@@ -82,3 +82,8 @@ xb push
 - A project moves between `xb` and the IDE without losing state.
 - Agents can use `xb` output directly for their next decision, with no extra parsing glue.
 
+
+## Development
+
+The [Go project models](models/) handle local project files and XBP archives.
+Run `go test ./...` with Go 1.25 or newer.
