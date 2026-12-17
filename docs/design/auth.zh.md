@@ -114,7 +114,7 @@ sequenceDiagram
 
 ## 环境
 
-各环境的账号、项目和课程互相独立。`xb` 对每个环境只需要两项配置：后端地址和该环境分配给 `cli` client 的 `clientID`。`clientID` 由各环境随机生成，互不相同，不属于机密。
+各环境的账号、项目和课程互相独立。`xb` 对每个环境只需要两项配置：后端地址和该环境分配给 `cli` client 的 `clientID`。`clientID` 由各环境随机生成，互不相同，不属于机密。只有浏览器登录用到 `clientID`，没有 `clientID` 的环境只能用令牌登录。
 
 内置环境：
 
@@ -127,7 +127,7 @@ sequenceDiagram
 其他环境（临时测试环境、本机后端）由用户添加，保存在用户配置里：
 
 ```
-xb env add <名称> --api-url <后端地址> --client-id <clientID>
+xb env add <名称> --api-url <后端地址> [--client-id <clientID>]
 xb env list [--json]
 xb env remove <名称>
 ```
@@ -300,5 +300,4 @@ run: xb auth login --env staging
 
 ## 待定
 
-- 内置环境的名称
 - macOS 上未签名的 `xb` 每次升级后首次访问钥匙串会弹一次授权窗口，发布时是否签名
