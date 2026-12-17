@@ -85,5 +85,8 @@ xb push
 
 ## Development
 
-The [Go project models](models/) handle local project files and XBP archives.
+Keep the `xb` executable entry point in `cmd/xb/` when adding the first command.
+Put implementation packages under `internal/`. The [project models](internal/models/)
+handle local project files and XBP archives.
+
 Run `go test ./...` with Go 1.25 or newer.
