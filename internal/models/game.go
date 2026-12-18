@@ -1,49 +1,41 @@
 package models
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"go/token"
 	"maps"
 	"math"
 	"path"
 	"slices"
-	"strconv"
 	"strings"
 )
 
 const stageFile = "assets/index.json"
+const stageScript = "main.spx"
+
+func spriteScript(name string) string { return name + ".spx" }
 
 func resourceDir(kind, name string) string { return "assets/" + kind + "/" + name + "/" }
 
-// Resource is a detached view. Config includes extensions and paths relative to the resource.
-type Resource struct {
-	Name   string
-	Config map[string]any
-}
-
-func list(records map[string]object) []Resource {
-	out := make([]Resource, 0, len(records))
-	for _, name := range slices.Sorted(maps.Keys(records)) {
-		out = append(out, Resource{name, clone(records[name]).(object)})
-	}
-	return out
-}
 func str(o object, key string) string { s, _ := o[key].(string); return s }
 func arr(o object, key string) []any  { a, _ := o[key].([]any); return a }
 func obj(o object, key string) object { a, _ := o[key].(object); return a }
 
-func (p *Project) asset(dir, rel string) error {
+func (p *projectBase) asset(dir, rel string) error {
 	if !valid(rel) || rel == indexFile {
-		return fmt.Errorf("%s: invalid asset path %q", p.file(dir), rel)
+		return problem(p.file(dir+indexFile), "", "invalid asset path %q", rel)
 	}
 	return p.require(dir + rel)
 }
 
-func (p *Project) resources(kind, schema string) (map[string]object, error) {
-	out := map[string]object{}
+func (p *projectBase) resources(kind, schema string) (resources, error) {
+	out := resources{}
+	var errs []error
 	ids := map[string]string{}
 	prefix := p.file("assets/" + kind + "/")
-	for _, file := range names(p.tree.files) {
+	for _, file := range p.tree.source.paths {
 		rest, ok := strings.CutPrefix(file, prefix)
 		if !ok {
 			continue
@@ -55,101 +47,106 @@ func (p *Project) resources(kind, schema string) (map[string]object, error) {
 		dir := resourceDir(kind, name)
 		cfg, err := p.doc(dir+indexFile, schema)
 		if err != nil {
-			return nil, err
+			errs = append(errs, err)
+			continue
 		}
 		if id, has := cfg["builder_id"].(string); has {
 			if other, dup := ids[id]; dup {
-				return nil, fmt.Errorf("%s: duplicate builder_id %q also used by %s", file, id, other)
+				errs = append(errs, problem(file, "/builder_id", "duplicate builder_id %q also used by %s", id, other))
 			}
 			ids[id] = name
 		}
+		rel := str(cfg, "path")
 		switch kind {
 		case "sprites":
 			if !validSprite(name) {
-				return nil, fmt.Errorf("%s: invalid sprite name %q", file, name)
+				errs = append(errs, problem(file, "", "invalid sprite name %q", name))
 			}
 		case "fonts":
 			if name == "default" {
-				return nil, fmt.Errorf("%s: reserved font name", file)
+				errs = append(errs, problem(file, "", "reserved font name"))
 			}
-			err = p.asset(dir, str(arr(cfg, "faces")[0].(object), "path"))
-		default:
-			err = p.asset(dir, str(cfg, "path"))
+			rel = str(arr(cfg, "faces")[0].(object), "path")
 		}
-		if err != nil {
-			return nil, err
+		r := &resource{name: name, config: cfg}
+		if kind != "sprites" {
+			if err := p.asset(dir, rel); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			r.path = dir + rel
 		}
-		out[name] = cfg
+		out[name] = r
 	}
-	return out, nil
+	return out, errors.Join(errs...)
 }
 func validSprite(name string) bool {
 	return token.IsIdentifier(name) && !slices.Contains(strings.Fields("main println error nil true false iota int float64 string bool void"), name)
 }
 
-// Game uses the same relative paths in standalone and embedded projects.
-type Game struct {
-	p                      *Project
+// GameProject uses the same relative paths in standalone and embedded projects.
+type GameProject struct {
+	*projectBase
 	stage                  object
-	sprites, sounds, fonts map[string]object
+	sprites, sounds, fonts resources
 }
 
-func (*Game) projectContent() {}
-func loadGame(p *Project) (*Game, error) {
-	g := &Game{p: p}
-	var err error
-	g.stage, err = p.doc(stageFile, "game/index")
-	if err != nil {
+func loadGame(p *projectBase) (*GameProject, error) {
+	if p.Type() != GameType {
+		return nil, problem(p.file(metadataFile), "/type", "expected game")
+	}
+	stage, stageErr := p.doc(stageFile, "game/index")
+	sprites, spriteErr := p.resources("sprites", "game/sprite")
+	sounds, soundErr := p.resources("sounds", "game/sound")
+	fonts, fontErr := p.resources("fonts", "game/font")
+	if err := errors.Join(stageErr, spriteErr, soundErr, fontErr); err != nil {
 		return nil, err
 	}
-	g.sprites, err = p.resources("sprites", "game/sprite")
-	if err != nil {
+	g := &GameProject{projectBase: p, stage: stage, sprites: sprites, sounds: sounds, fonts: fonts}
+	if err := p.optionalText(stageScript); err != nil {
 		return nil, err
 	}
-	g.sounds, err = p.resources("sounds", "game/sound")
-	if err != nil {
-		return nil, err
-	}
-	g.fonts, err = p.resources("fonts", "game/font")
-	if err != nil {
-		return nil, err
-	}
-	for file := range p.tree.files {
-		rel, ok := strings.CutPrefix(file, p.root)
-		if ok && !strings.Contains(rel, "/") && strings.HasSuffix(rel, ".spx") {
-			if err := p.requireText(rel); err != nil {
-				return nil, err
-			}
+	for _, name := range slices.Sorted(maps.Keys(g.sprites)) {
+		if err := p.optionalText(spriteScript(name)); err != nil {
+			return nil, err
 		}
 	}
 	return g, g.checkReferences()
 }
 
-func (g *Game) Stage() map[string]any { return clone(g.stage).(object) }
-func (g *Game) Sprites() []Resource   { return list(g.sprites) }
-func (g *Game) Sounds() []Resource    { return list(g.sounds) }
-func (g *Game) Fonts() []Resource     { return list(g.fonts) }
-func (g *Game) Script() string        { return g.p.text("main.spx") }
-func (g *Game) SetScript(s string)    { g.p.setText("main.spx", s) }
-func (g *Game) Sprite(name string) (*Sprite, error) {
-	cfg, ok := g.sprites[name]
+// RawStage returns a detached copy of the stage JSON including extensions.
+func (g *GameProject) RawStage() map[string]any { return clone(g.stage).(object) }
+func (g *GameProject) Script() string           { return g.text(stageScript) }
+func (g *GameProject) SetScript(s string) error { return g.setText(stageScript, s) }
+func (g *GameProject) Sprite(name string) (*Sprite, error) {
+	r, ok := g.sprites[name]
 	if !ok {
 		return nil, fmt.Errorf("sprite %q not found", name)
 	}
-	return &Sprite{g, name, cfg}, nil
+	return &Sprite{g, r}, nil
 }
 
-// Sprite is a live handle to one sprite in a Game.
+// Sprite is a live handle to one sprite in a GameProject.
 type Sprite struct {
-	g      *Game
-	name   string
-	config object
+	g *GameProject
+	*resource
 }
 
-func (s *Sprite) Script() string           { return s.g.p.text(s.name + ".spx") }
-func (s *Sprite) SetScript(code string)    { s.g.p.setText(s.name+".spx", code) }
-func (s *Sprite) Config() map[string]any   { return clone(s.config).(object) }
-func num(v any) float64                    { n, _ := strconv.ParseFloat(fmt.Sprint(v), 64); return n }
+func (s *Sprite) Script() string              { return s.g.text(spriteScript(s.name)) }
+func (s *Sprite) SetScript(code string) error { return s.g.setText(spriteScript(s.name), code) }
+
+// checkNumbers validates the range of typed fields when loading.
+func num(v any) float64 {
+	switch n := v.(type) {
+	case json.Number:
+		f, _ := n.Float64()
+		return f
+	case float64:
+		return n
+	default:
+		return 0
+	}
+}
 func (s *Sprite) Position() (x, y float64) { return num(s.config["x"]), num(s.config["y"]) }
 
 // MoveTo sets world coordinates, leaving absent zero-valued axes untouched.
@@ -181,6 +178,9 @@ func (s *Sprite) SetCollision(shape string, params ...float64) error {
 		}
 		values[i] = n
 	}
+	if old, values := s.Collision(); old == shape && slices.Equal(values, params) {
+		return nil
+	}
 	s.config["collisionShapeType"] = shape
 	s.config["collisionShapeParams"] = values
 	return nil
@@ -188,34 +188,43 @@ func (s *Sprite) SetCollision(shape string, params ...float64) error {
 
 // RenameSound updates structured references. Scripts are never rewritten.
 // Only the sound configuration and its referenced file move.
-func (g *Game) RenameSound(old, name string) error {
-	cfg, ok := g.sounds[old]
-	if !ok {
-		return fmt.Errorf("unknown sound %q", old)
+func (g *GameProject) RenameSound(old, name string) error {
+	sound, err := g.Sound(old)
+	if err != nil {
+		return err
 	}
+	return sound.Rename(name)
+}
+
+// Rename moves the sound and updates animation actions. Script text is unchanged.
+func (s *Sound) Rename(name string) error {
+	g, r := s.game, s.resource
+	old := r.name
 	if old == name {
 		return nil
 	}
 	if !valid(name) || strings.Contains(name, "/") {
 		return fmt.Errorf("invalid sound name %q", name)
 	}
-	src, dst := g.p.file(resourceDir("sounds", old)), g.p.file(resourceDir("sounds", name))
-	t := g.p.tree
+	src, dst := g.file(resourceDir("sounds", old)), g.file(resourceDir("sounds", name))
+	t := g.tree
 	for file := range t.files {
 		if file == path.Clean(dst) || strings.HasPrefix(file, dst) {
 			return fmt.Errorf("%s already exists", dst)
 		}
 	}
-	for _, rel := range []string{indexFile, str(cfg, "path")} {
+	for _, rel := range []string{indexFile, str(r.config, "path")} {
 		t.files[dst+rel] = t.files[src+rel]
 		delete(t.files, src+rel)
 	}
 	t.docs[dst+indexFile] = t.docs[src+indexFile]
 	delete(t.docs, src+indexFile)
-	g.sounds[name] = cfg
+	r.name = name
+	r.path = resourceDir("sounds", name) + str(r.config, "path")
+	g.sounds[name] = r
 	delete(g.sounds, old)
-	for _, cfg := range g.sprites {
-		for _, animation := range obj(cfg, "fAnimations") {
+	for _, sprite := range g.sprites {
+		for _, animation := range obj(sprite.config, "fAnimations") {
 			for _, key := range []string{"onPlay", "onStart"} {
 				action := obj(animation.(object), key)
 				if str(action, "play") == old {

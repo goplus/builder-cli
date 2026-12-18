@@ -82,11 +82,13 @@ xb push
 - A project moves between `xb` and the IDE without losing state.
 - Agents can use `xb` output directly for their next decision, with no extra parsing glue.
 
-
 ## Development
 
-Keep the `xb` executable entry point in `cmd/xb/` when adding the first command.
-Put implementation packages under `internal/`. The [project models](internal/models/)
+Use Go 1.25 or newer. Run the CLI from the repository root with
+`go run ./cmd/xb`.
+
+The [CLI entry point](cmd/xb/main.go) lives in `cmd/xb/`. Implementation
+packages live under `internal/`. The [project models](internal/models/)
 handle local project files and XBP archives.
 
-Run `go test ./...` with Go 1.25 or newer.
+Run `go test ./...` to run the test suite.

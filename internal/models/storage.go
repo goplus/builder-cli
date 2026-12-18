@@ -7,19 +7,24 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
+const maxXBPBytes uint64 = 512 << 20
+
 // ReadXBP reads a ZIP snapshot without extracting entries to disk.
-// maxBytes bounds the total uncompressed payload.
-func ReadXBP(r io.ReaderAt, size, maxBytes int64) (*Project, error) {
+// The total uncompressed payload may not exceed 512 MiB.
+func ReadXBP(r io.ReaderAt, size int64) (Project, error) {
 	z, err := zip.NewReader(r, size)
 	if err != nil {
 		return nil, err
 	}
+	remaining := maxXBPBytes
 	files := Files{}
 	for _, f := range z.File {
 		name := strings.TrimSuffix(f.Name, "/")
@@ -32,7 +37,7 @@ func ReadXBP(r io.ReaderAt, size, maxBytes int64) (*Project, error) {
 		if _, dup := files[name]; dup || !f.Mode().IsRegular() {
 			return nil, fmt.Errorf("duplicate or irregular entry %q", name)
 		}
-		if maxBytes < 0 || f.UncompressedSize64 > uint64(maxBytes) {
+		if f.UncompressedSize64 > remaining {
 			return nil, fmt.Errorf("XBP exceeds byte limit at %s", name)
 		}
 		src, err := f.Open()
@@ -44,15 +49,15 @@ func ReadXBP(r io.ReaderAt, size, maxBytes int64) (*Project, error) {
 		if err != nil {
 			return nil, err
 		}
-		maxBytes -= int64(len(b))
+		remaining -= f.UncompressedSize64
 		files[name] = b
 	}
-	return Load(files)
+	return loadSnapshot(files)
 }
 
 // WriteXBP writes a deterministic archive of the complete snapshot, including
 // unknown files. Use Files to inspect the contents before sharing an archive.
-func (p *Project) WriteXBP(w io.Writer) error {
+func (p *projectBase) WriteXBP(w io.Writer) error {
 	files, err := p.Files()
 	if err != nil {
 		return err
@@ -72,14 +77,15 @@ func (p *Project) WriteXBP(w io.Writer) error {
 
 // Directory tracks the original bytes for a preview and a guarded in-place save.
 type Directory struct {
-	project  *Project
+	project  Project
 	dir      string
 	original Files
 }
 
-func (d *Directory) Project() *Project { return d.project }
+func (d *Directory) Project() Project { return d.project }
 
-// OpenDir reads a local project, excluding version control data and symlinks.
+// OpenDir reads project files on demand from the directory inventory.
+// Unrelated files, Git metadata and symlinks stay outside the project.
 func OpenDir(dir string) (*Directory, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
@@ -90,7 +96,7 @@ func OpenDir(dir string) (*Directory, error) {
 		return nil, err
 	}
 	defer root.Close()
-	files := Files{}
+	var paths []string
 	err = fs.WalkDir(root.FS(), ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -104,21 +110,25 @@ func OpenDir(dir string) (*Directory, error) {
 		if !d.Type().IsRegular() {
 			return nil
 		}
-		data, err := root.ReadFile(name)
-		if err != nil {
-			return err
-		}
-		files[name] = data
+		paths = append(paths, name)
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	p, err := Load(files)
+	slices.Sort(paths)
+	src := &source{paths: paths, read: func(name string) ([]byte, error) {
+		if _, ok := slices.BinarySearch(paths, name); !ok {
+			return nil, fs.ErrNotExist
+		}
+		return root.ReadFile(name)
+	}}
+	files := Files{}
+	p, err := loadSource(src, files)
 	if err != nil {
 		return nil, err
 	}
-	return &Directory{p, abs, files}, nil
+	return &Directory{p, abs, maps.Clone(files)}, nil
 }
 
 type Changes struct{ Added, Modified, Removed []string }
@@ -139,28 +149,52 @@ func diff(before, after Files) Changes {
 	}
 	return c
 }
-func (d *Directory) Preview() (Changes, error) {
+
+// ConflictError identifies an affected path whose current state does not
+// match the snapshot taken when the directory was opened or last saved.
+type ConflictError struct {
+	Path string
+	Err  error
+}
+
+func (e *ConflictError) Error() string { return e.Path + ": " + e.Err.Error() }
+func (e *ConflictError) Unwrap() error { return e.Err }
+
+// Preview checks the current filesystem without writing. Save repeats the
+// check, since the directory may change after a preview.
+func (d *Directory) Preview() (Changes, error) { return d.apply(false) }
+
+// Save writes changes atomically per modified file, not across files.
+func (d *Directory) Save() error {
+	_, err := d.apply(true)
+	return err
+}
+
+func (d *Directory) apply(write bool) (Changes, error) {
 	files, err := d.project.Files()
 	if err != nil {
 		return Changes{}, err
 	}
-	return diff(d.original, files), nil
-}
-
-// Save preflights every affected file. Writes are atomic per modified file,
-// not across a set of files. Concurrent editing needs external coordination.
-func (d *Directory) Save() error {
-	files, err := d.project.Files()
-	if err != nil {
-		return err
-	}
 	c := diff(d.original, files)
 	root, err := os.OpenRoot(d.dir)
 	if err != nil {
-		return err
+		return Changes{}, err
 	}
 	defer root.Close()
 	modes := map[string]fs.FileMode{}
+	if err := d.preflight(root, c, modes); err != nil {
+		return Changes{}, err
+	}
+	if write {
+		if err := writeChanges(root, c, files, modes); err != nil {
+			return Changes{}, err
+		}
+		d.original = files
+	}
+	return c, nil
+}
+
+func (d *Directory) preflight(root *os.Root, c Changes, modes map[string]fs.FileMode) error {
 	for _, group := range [][]string{c.Added, c.Modified, c.Removed} {
 		for _, name := range group {
 			if _, err := filepath.Localize(name); err != nil {
@@ -178,7 +212,7 @@ func (d *Directory) Save() error {
 					return err
 				}
 				if info.Mode()&fs.ModeSymlink != 0 {
-					return fmt.Errorf("symlink at %q", part)
+					return &ConflictError{name, fmt.Errorf("symlink at %q", part)}
 				}
 				if part == name {
 					modes[name] = info.Mode()
@@ -186,20 +220,24 @@ func (d *Directory) Save() error {
 			}
 			if old, exists := d.original[name]; exists {
 				if mode, ok := modes[name]; !ok || !mode.IsRegular() {
-					return fmt.Errorf("%s: missing or replaced", name)
+					return &ConflictError{name, errors.New("missing or replaced")}
 				}
 				current, err := root.ReadFile(name)
 				if err != nil {
 					return err
 				}
 				if !bytes.Equal(old, current) {
-					return fmt.Errorf("%s: modified outside the project model", name)
+					return &ConflictError{name, errors.New("modified outside the project model")}
 				}
 			} else if _, ok := modes[name]; ok {
-				return fmt.Errorf("%s: %w", name, fs.ErrExist)
+				return &ConflictError{name, fs.ErrExist}
 			}
 		}
 	}
+	return nil
+}
+
+func writeChanges(root *os.Root, c Changes, files Files, modes map[string]fs.FileMode) error {
 	for _, name := range c.Added {
 		if err := root.MkdirAll(path.Dir(name), 0755); err != nil {
 			return err
@@ -218,7 +256,6 @@ func (d *Directory) Save() error {
 			return err
 		}
 	}
-	d.original = files
 	return nil
 }
 func writeNew(root *os.Root, name string, data []byte, mode fs.FileMode) error {
